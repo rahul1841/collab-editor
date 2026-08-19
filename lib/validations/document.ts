@@ -24,6 +24,11 @@ export const updateMemberRoleSchema = z.object({
   role: z.enum([DocumentRole.EDITOR, DocumentRole.VIEWER]),
 });
 
+export const removeMemberSchema = z.object({
+  documentId: documentIdSchema,
+  memberId: memberIdSchema,
+});
+
 export const restoreVersionSchema = z.object({
   documentId: documentIdSchema,
   revision: z.coerce.number().int().min(0),
@@ -36,5 +41,6 @@ export const deleteDocumentSchema = z.object({
 export type CreateDocumentInput = z.infer<typeof createDocumentSchema>;
 export type AddMemberInput = z.infer<typeof addMemberSchema>;
 export type UpdateMemberRoleInput = z.infer<typeof updateMemberRoleSchema>;
+export type RemoveMemberInput = z.infer<typeof removeMemberSchema>;
 export type RestoreVersionInput = z.infer<typeof restoreVersionSchema>;
 export type DeleteDocumentInput = z.infer<typeof deleteDocumentSchema>;

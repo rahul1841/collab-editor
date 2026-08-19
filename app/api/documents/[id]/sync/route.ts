@@ -1,5 +1,10 @@
 import { auth } from "@/auth";
 import {
+  PayloadTooLargeError,
+  readLimitedJson,
+} from "@/lib/http/read-limited-json";
+import { checkRateLimit, formatRetryAfter } from "@/lib/rate-limit";
+import {
   syncRequestSchema,
   MAX_SYNC_PAYLOAD_BYTES,
 } from "@/lib/validations/sync";
@@ -10,7 +15,12 @@ type SyncRouteContext = {
   params: Promise<{ id: string }>;
 };
 
-class PayloadTooLargeError extends Error {}
+// One open document polls every 5s and may issue up to five requests in a
+// single pass while draining a backlog, so ~60 requests per minute per document
+// is normal. The ceiling is set to ten documents' worth so that a user with
+// several tabs open, or one catching up after being offline, never trips it.
+const SYNC_REQUEST_LIMIT = 600;
+const SYNC_WINDOW_MS = 60_000;
 
 export async function POST(request: Request, context: SyncRouteContext) {
   const { id } = await context.params;
@@ -47,10 +57,30 @@ export async function POST(request: Request, context: SyncRouteContext) {
     return Response.json({ error: "Unauthorized" }, { status: 401 });
   }
 
+  const rateLimit = checkRateLimit(
+    `sync:${session.user.id}`,
+    SYNC_REQUEST_LIMIT,
+    SYNC_WINDOW_MS,
+  );
+
+  if (!rateLimit.allowed) {
+    return Response.json(
+      {
+        error: `Too many sync requests. Try again in ${formatRetryAfter(rateLimit.retryAfterSeconds)}.`,
+      },
+      {
+        status: 429,
+        headers: {
+          "Retry-After": String(rateLimit.retryAfterSeconds),
+        },
+      },
+    );
+  }
+
   let body: unknown;
 
   try {
-    body = await readLimitedJson(request);
+    body = await readLimitedJson(request, MAX_SYNC_PAYLOAD_BYTES);
   } catch (error) {
     if (error instanceof PayloadTooLargeError) {
       return Response.json(
@@ -94,41 +124,4 @@ export async function POST(request: Request, context: SyncRouteContext) {
       { status: 500 },
     );
   }
-}
-
-async function readLimitedJson(request: Request) {
-  if (!request.body) {
-    throw new Error("Request body is missing");
-  }
-
-  const reader = request.body.getReader();
-  const chunks: Uint8Array[] = [];
-  let totalBytes = 0;
-
-  while (true) {
-    const { done, value } = await reader.read();
-
-    if (done) {
-      break;
-    }
-
-    totalBytes += value.byteLength;
-
-    if (totalBytes > MAX_SYNC_PAYLOAD_BYTES) {
-      await reader.cancel();
-      throw new PayloadTooLargeError();
-    }
-
-    chunks.push(value);
-  }
-
-  const body = new Uint8Array(totalBytes);
-  let offset = 0;
-
-  for (const chunk of chunks) {
-    body.set(chunk, offset);
-    offset += chunk.byteLength;
-  }
-
-  return JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(body));
 }

@@ -13,10 +13,20 @@ export type LocalSyncResult = {
   state: "synced" | "pending" | "error";
   conflicted: boolean;
   unavailable: boolean;
+  // True when the queued change can never succeed as-is. Retrying is pointless,
+  // so the editor stops promising a retry and shows `message` instead.
+  fatal: boolean;
+  message: string | null;
 };
 
 const activeSyncs = new Map<string, Promise<LocalSyncResult>>();
 const MAX_PAGES_PER_RUN = 5;
+
+// Statuses the server only returns for a request that is wrong on its own terms
+// — an oversized document, a viewer submitting an edit, a reused operation id.
+// Backing off and retrying these forever burns requests and leaves the user
+// staring at "retrying" for a change that will never land.
+const TERMINAL_SYNC_STATUSES = new Set([400, 403, 409, 413, 415, 422]);
 
 export function syncLocalDocument(documentId: string) {
   const activeSync = activeSyncs.get(documentId);
@@ -44,6 +54,8 @@ async function performSync(documentId: string): Promise<LocalSyncResult> {
       state: "error",
       conflicted: false,
       unavailable: false,
+      fatal: false,
+      message: null,
     };
   }
 
@@ -53,6 +65,8 @@ async function performSync(documentId: string): Promise<LocalSyncResult> {
       state: "pending",
       conflicted: false,
       unavailable: false,
+      fatal: false,
+      message: null,
     };
   }
 
@@ -67,6 +81,8 @@ async function performSync(documentId: string): Promise<LocalSyncResult> {
         state: "error",
         conflicted,
         unavailable: false,
+        fatal: false,
+        message: null,
       };
     }
 
@@ -75,7 +91,9 @@ async function performSync(documentId: string): Promise<LocalSyncResult> {
       .equals(documentId)
       .first();
     const operation =
-      queuedOperation && queuedOperation.nextRetryAt <= Date.now()
+      queuedOperation &&
+      !queuedOperation.fatalError &&
+      queuedOperation.nextRetryAt <= Date.now()
         ? queuedOperation
         : null;
     const request: SyncRequest = {
@@ -101,6 +119,8 @@ async function performSync(documentId: string): Promise<LocalSyncResult> {
         state: "error",
         conflicted,
         unavailable: false,
+        fatal: false,
+        message: null,
       };
     }
 
@@ -110,10 +130,31 @@ async function performSync(documentId: string): Promise<LocalSyncResult> {
         state: "error",
         conflicted,
         unavailable: true,
+        fatal: false,
+        message: null,
       };
     }
 
     if (!response.ok) {
+      const serverMessage = await readErrorMessage(response);
+
+      if (TERMINAL_SYNC_STATUSES.has(response.status)) {
+        const reason =
+          serverMessage ??
+          `The server rejected this change (${response.status}).`;
+
+        await blockOperation(documentId, operation, reason);
+
+        return {
+          document: (await db.documents.get(documentId)) ?? null,
+          state: "error",
+          conflicted,
+          unavailable: false,
+          fatal: true,
+          message: reason,
+        };
+      }
+
       await recordFailedAttempt(documentId, operation);
 
       return {
@@ -121,6 +162,8 @@ async function performSync(documentId: string): Promise<LocalSyncResult> {
         state: "error",
         conflicted,
         unavailable: false,
+        fatal: false,
+        message: serverMessage,
       };
     }
 
@@ -136,6 +179,8 @@ async function performSync(documentId: string): Promise<LocalSyncResult> {
         state: "error",
         conflicted,
         unavailable: false,
+        fatal: false,
+        message: null,
       };
     }
 
@@ -149,6 +194,8 @@ async function performSync(documentId: string): Promise<LocalSyncResult> {
         state: "error",
         conflicted,
         unavailable: false,
+        fatal: false,
+        message: null,
       };
     }
 
@@ -163,8 +210,16 @@ async function performSync(documentId: string): Promise<LocalSyncResult> {
     });
     conflicted ||= reconciliation.conflicted;
 
-    const continueImmediately =
-      parsed.data.hasMore || Boolean(reconciliation.document?.dirty);
+    // Only loop again for work that can actually go out now. Looping on an
+    // operation that is backing off or blocked just spends the page budget on
+    // pull-only requests.
+    const pendingOperation = reconciliation.operation;
+    const readyToPush = Boolean(
+      pendingOperation &&
+        !pendingOperation.fatalError &&
+        pendingOperation.nextRetryAt <= Date.now(),
+    );
+    const continueImmediately = parsed.data.hasMore || readyToPush;
 
     if (!continueImmediately) {
       return {
@@ -172,18 +227,46 @@ async function performSync(documentId: string): Promise<LocalSyncResult> {
         state: reconciliation.document?.dirty ? "pending" : "synced",
         conflicted,
         unavailable: false,
+        fatal: Boolean(pendingOperation?.fatalError),
+        message: pendingOperation?.fatalError ?? null,
       };
     }
   }
 
   const document = (await db.documents.get(documentId)) ?? null;
+  const remainingOperation = await db.operations
+    .where("documentId")
+    .equals(documentId)
+    .first();
 
   return {
     document,
     state: document?.dirty ? "pending" : "synced",
     conflicted,
     unavailable: false,
+    fatal: Boolean(remainingOperation?.fatalError),
+    message: remainingOperation?.fatalError ?? null,
   };
+}
+
+async function readErrorMessage(response: Response) {
+  try {
+    const body: unknown = await response.json();
+
+    if (
+      body &&
+      typeof body === "object" &&
+      "error" in body &&
+      typeof (body as { error: unknown }).error === "string"
+    ) {
+      return (body as { error: string }).error;
+    }
+  } catch {
+    // A non-JSON error body is not worth surfacing; the caller falls back to a
+    // generic message built from the status code.
+  }
+
+  return null;
 }
 
 async function reconcileSyncResponse({
@@ -201,6 +284,7 @@ async function reconcileSyncResponse({
     return {
       document: null,
       conflicted: false,
+      operation: null,
     };
   }
 
@@ -211,6 +295,7 @@ async function reconcileSyncResponse({
       return {
         document: null,
         conflicted: false,
+        operation: null,
       };
     }
 
@@ -222,8 +307,12 @@ async function reconcileSyncResponse({
       operationAtRequest &&
         response.acknowledgedOperationIds.includes(operationAtRequest.id),
     );
+    // Compare content rather than `updatedAt`: both writes stamp Date.now(),
+    // so a local save landing in the same millisecond as the document it edits
+    // is invisible to a timestamp check, and the edit is dropped from the
+    // rebase and overwritten by the server content below.
     const localChangedDuringRequest =
-      currentDocument.updatedAt !== documentAtRequest.updatedAt;
+      currentDocument.content !== documentAtRequest.content;
     let nextContent = response.document.content;
     let pendingPatch: TextPatch | null = null;
     let localConflict = false;
@@ -263,8 +352,18 @@ async function reconcileSyncResponse({
 
     await db.operations.where("documentId").equals(documentAtRequest.id).delete();
 
+    // The re-queued patch continues the existing operation unless the server
+    // acknowledged it. Resetting the retry metadata unconditionally meant a
+    // successful pull-only sync — which happens every few seconds while an
+    // operation backs off — wiped the backoff and re-armed an immediate push,
+    // so attemptCount could never climb and the delay cap was unreachable.
+    const continuesCurrentOperation = Boolean(
+      currentOperation && !operationWasAcknowledged,
+    );
+    let requeuedOperation: LocalSyncOperation | null = null;
+
     if (pendingPatch) {
-      await db.operations.put({
+      requeuedOperation = {
         id: currentOperation?.id ?? crypto.randomUUID(),
         documentId: documentAtRequest.id,
         clientId:
@@ -274,9 +373,18 @@ async function reconcileSyncResponse({
         baseRevision: response.document.revision,
         patch: pendingPatch,
         createdAt: Date.now(),
-        attemptCount: 0,
-        nextRetryAt: 0,
-      });
+        attemptCount: continuesCurrentOperation
+          ? (currentOperation?.attemptCount ?? 0)
+          : 0,
+        nextRetryAt: continuesCurrentOperation
+          ? (currentOperation?.nextRetryAt ?? 0)
+          : 0,
+        ...(continuesCurrentOperation && currentOperation?.fatalError
+          ? { fatalError: currentOperation.fatalError }
+          : {}),
+      };
+
+      await db.operations.put(requeuedOperation);
     }
 
     const updatedDocument: LocalDocument = {
@@ -293,7 +401,34 @@ async function reconcileSyncResponse({
     return {
       document: updatedDocument,
       conflicted: localConflict,
+      operation: requeuedOperation,
     };
+  });
+}
+
+async function blockOperation(
+  documentId: string,
+  attemptedOperation: LocalSyncOperation | null,
+  reason: string,
+) {
+  if (!attemptedOperation) {
+    return;
+  }
+
+  const db = getLocalDb();
+
+  if (!db) {
+    return;
+  }
+
+  await db.transaction("rw", db.operations, async () => {
+    const currentOperation = await db.operations.get(attemptedOperation.id);
+
+    if (!currentOperation || currentOperation.documentId !== documentId) {
+      return;
+    }
+
+    await db.operations.update(currentOperation.id, { fatalError: reason });
   });
 }
 

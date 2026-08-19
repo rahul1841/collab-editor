@@ -19,4 +19,8 @@ export type LocalSyncOperation = {
   createdAt: number;
   attemptCount: number;
   nextRetryAt: number;
+  // Set when the server rejected this operation for a reason that retrying
+  // cannot fix. A blocked operation is never sent again; editing the document
+  // replaces it with a fresh one, which is the intended way to recover.
+  fatalError?: string;
 };

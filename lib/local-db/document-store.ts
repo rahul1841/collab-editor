@@ -1,6 +1,7 @@
 import { getLocalDb } from "./database";
 import type { LocalDocument } from "./types";
 import { createTextPatch } from "@/lib/sync/text-operation";
+import { MAX_DOCUMENT_LENGTH } from "@/lib/validations/sync";
 
 type ServerSnapshot = {
   title: string;
@@ -63,6 +64,15 @@ export async function loadOrSeedDocument(
 }
 
 export async function saveLocalContent(documentId: string, content: string) {
+  // The server enforces this too, but only after the change has been queued —
+  // at which point the operation is rejected forever and blocks every later
+  // edit behind it. Failing here tells the user while they can still undo it.
+  if (content.length > MAX_DOCUMENT_LENGTH) {
+    throw new Error(
+      `This document is ${content.length.toLocaleString()} characters, over the ${MAX_DOCUMENT_LENGTH.toLocaleString()} character limit. Shorten it to keep syncing.`,
+    );
+  }
+
   const db = getLocalDb();
 
   if (!db) {

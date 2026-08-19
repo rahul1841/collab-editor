@@ -17,9 +17,13 @@ export default async function LoginPage({
         Access your documents and continue editing offline.
       </p>
 
+      {/* Wording has to hold for an address that was already registered too --
+          that path deliberately looks identical so the form cannot be used to
+          test which emails have accounts. */}
       {params.registered ? (
         <p className="mt-4 rounded-md bg-green-50 px-3 py-2 text-sm text-green-800">
-          Account created. You can log in now.
+          Your account is ready. Log in below — if you already had an account,
+          use your existing password.
         </p>
       ) : null}
 

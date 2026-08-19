@@ -1,6 +1,6 @@
 "use server";
 
-import { DocumentRole } from "@prisma/client";
+import { DocumentRole, Prisma } from "@prisma/client";
 import { randomUUID } from "crypto";
 import { revalidatePath } from "next/cache";
 import { redirect } from "next/navigation";
@@ -8,14 +8,24 @@ import { requireUser } from "@/lib/auth/require-user";
 import { canEditDocument, canManageMembers } from "@/lib/documents/permissions";
 import { getDocumentMembership } from "@/lib/documents/queries";
 import { db } from "@/lib/db";
+import { checkRateLimit, formatRetryAfter } from "@/lib/rate-limit";
 import { createTextPatch } from "@/lib/sync/text-operation";
 import {
   addMemberSchema,
   deleteDocumentSchema,
   documentIdSchema,
+  removeMemberSchema,
   restoreVersionSchema,
   updateMemberRoleSchema,
 } from "@/lib/validations/document";
+
+// Inviting by email inevitably tells the owner whether an address has an
+// account — the success path names it, and the owner can already read the
+// member list. Vague error copy does not change that, it only makes a genuine
+// mistake harder to correct, so the messages below stay specific and the abuse
+// case is handled by rate limiting bulk probing instead.
+const ADD_MEMBER_LIMIT = 20;
+const ADD_MEMBER_WINDOW_MS = 60 * 60 * 1_000;
 
 export type AddMemberState = {
   error?: string;
@@ -23,6 +33,11 @@ export type AddMemberState = {
 };
 
 export type UpdateMemberRoleState = {
+  error?: string;
+  success?: string;
+};
+
+export type RemoveMemberState = {
   error?: string;
   success?: string;
 };
@@ -53,40 +68,47 @@ export async function addMemberAction(
     return { error: "Only the document owner can add members" };
   }
 
+  const rateLimit = checkRateLimit(
+    `add-member:${user.id}`,
+    ADD_MEMBER_LIMIT,
+    ADD_MEMBER_WINDOW_MS,
+  );
+
+  if (!rateLimit.allowed) {
+    return {
+      error: `Too many invitations. Try again in ${formatRetryAfter(rateLimit.retryAfterSeconds)}.`,
+    };
+  }
+
   const invitedUser = await db.user.findUnique({
     where: { email: parsed.data.email },
   });
 
   if (!invitedUser) {
-    return { error: "No user found with that email. They need to sign up first." };
-  }
-
-  if (invitedUser.id === user.id) {
-    return { error: "You are already a member of this document" };
-  }
-
-  const existingMembership = await db.documentMember.findUnique({
-    where: {
-      documentId_userId: {
-        documentId: parsed.data.documentId,
-        userId: invitedUser.id,
-      },
-    },
-  });
-
-  if (existingMembership) {
     return {
-      error: "That user is already a member. Change their role in the members list below.",
+      error: "No account uses that email. Ask them to sign up first.",
     };
   }
 
-  await db.documentMember.create({
-    data: {
-      documentId: parsed.data.documentId,
-      userId: invitedUser.id,
-      role: parsed.data.role,
-    },
-  });
+  try {
+    await db.documentMember.create({
+      data: {
+        documentId: parsed.data.documentId,
+        userId: invitedUser.id,
+        role: parsed.data.role,
+      },
+    });
+  } catch (error) {
+    // Let the compound unique index settle it rather than checking first, which
+    // would leave a double-submitted form racing between the two statements.
+    if (isUniqueConstraintError(error)) {
+      return {
+        error: `${invitedUser.email} is already a member. Change their role in the members list below.`,
+      };
+    }
+
+    throw error;
+  }
 
   revalidatePath(`/documents/${parsed.data.documentId}`);
 
@@ -181,6 +203,46 @@ export async function updateMemberRoleStateAction(
   revalidatePath(`/documents/${parsed.data.documentId}`);
 
   return { success: `Role updated to ${parsed.data.role.toLowerCase()}.` };
+}
+
+export async function removeMemberAction(
+  _prevState: RemoveMemberState,
+  formData: FormData,
+): Promise<RemoveMemberState> {
+  const user = await requireUser();
+
+  const parsed = removeMemberSchema.safeParse({
+    documentId: formData.get("documentId"),
+    memberId: formData.get("memberId"),
+  });
+
+  if (!parsed.success) {
+    return { error: parsed.error.issues[0]?.message ?? "Invalid input" };
+  }
+
+  const membership = await getDocumentMembership(user.id, parsed.data.documentId);
+
+  if (!membership || !canManageMembers(membership.role)) {
+    return { error: "Only the document owner can remove members" };
+  }
+
+  // Scoping the delete to the document and to non-owner rows means a stale or
+  // forged member id can never orphan the owner or touch another document.
+  const { count } = await db.documentMember.deleteMany({
+    where: {
+      id: parsed.data.memberId,
+      documentId: parsed.data.documentId,
+      role: { not: DocumentRole.OWNER },
+    },
+  });
+
+  if (count === 0) {
+    return { error: "Member not found" };
+  }
+
+  revalidatePath(`/documents/${parsed.data.documentId}`);
+
+  return { success: "Member removed." };
 }
 
 export async function deleteDocumentAction(formData: FormData) {
@@ -347,4 +409,11 @@ function redirectToDocumentOrDashboard(
   }
 
   redirect(`/documents/${parsed.data}`);
+}
+
+function isUniqueConstraintError(error: unknown) {
+  return (
+    error instanceof Prisma.PrismaClientKnownRequestError &&
+    error.code === "P2002"
+  );
 }

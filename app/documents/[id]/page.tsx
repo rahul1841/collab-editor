@@ -15,7 +15,7 @@ import { DocumentEditor } from "@/components/documents/document-editor";
 import { AddMemberForm } from "./add-member-form";
 import { AiAssistant } from "./ai-assistant";
 import { DeleteDocumentForm } from "./delete-document-form";
-import { MemberRoleForm } from "./member-role-form";
+import { MemberRoleForm, RemoveMemberForm } from "./member-role-form";
 import { VersionHistory } from "./version-history";
 
 type DocumentPageProps = {
@@ -107,11 +107,17 @@ export default async function DocumentPage({ params }: DocumentPageProps) {
                     </span>
                   </div>
                   {userCanManageMembers && member.role !== DocumentRole.OWNER ? (
-                    <MemberRoleForm
-                      documentId={document.id}
-                      memberId={member.id}
-                      currentRole={member.role}
-                    />
+                    <div className="flex flex-wrap items-start gap-2">
+                      <MemberRoleForm
+                        documentId={document.id}
+                        memberId={member.id}
+                        currentRole={member.role}
+                      />
+                      <RemoveMemberForm
+                        documentId={document.id}
+                        memberId={member.id}
+                      />
+                    </div>
                   ) : null}
                 </li>
               ))}

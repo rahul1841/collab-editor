@@ -66,6 +66,25 @@ export function applyTextPatch(content: string, patch: TextPatch) {
   );
 }
 
+// Where an offset ends up after a patch is applied. Assigning a new value to a
+// textarea resets its caret to the end, so remote content arriving mid-edit
+// would drop the caret unless the offsets are carried across the patch.
+export function mapOffsetThroughPatch(offset: number, patch: TextPatch) {
+  if (offset <= patch.start) {
+    return offset;
+  }
+
+  const deletionEnd = patch.start + patch.deleteCount;
+
+  if (offset >= deletionEnd) {
+    return offset + patch.insertText.length - patch.deleteCount;
+  }
+
+  // The offset sat inside text that was replaced. There is no faithful position
+  // inside the replacement, so collapse to its end.
+  return patch.start + patch.insertText.length;
+}
+
 export function mergeTextPatch(
   baseContent: string,
   localPatch: TextPatch,

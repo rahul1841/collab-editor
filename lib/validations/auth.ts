@@ -14,5 +14,14 @@ export const registerSchema = z.object({
     .max(72, "Password is too long"),
 });
 
+/**
+ * Collapses casing and padding for rate-limit keys so "User@Example.com" and
+ * "user@example.com" share a bucket. Stored addresses are deliberately left
+ * untouched: credential lookups compare them verbatim.
+ */
+export function normalizeEmailKey(email: string) {
+  return email.trim().toLowerCase();
+}
+
 export type LoginInput = z.infer<typeof loginSchema>;
 export type RegisterInput = z.infer<typeof registerSchema>;
