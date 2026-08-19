@@ -38,9 +38,24 @@ export const deleteDocumentSchema = z.object({
   documentId: documentIdSchema,
 });
 
+export const renameDocumentSchema = z.object({
+  documentId: documentIdSchema,
+  title: z
+    .string()
+    .trim()
+    .min(1, "Title is required")
+    .max(120, "Title must be 120 characters or fewer"),
+});
+
+export const leaveDocumentSchema = z.object({
+  documentId: documentIdSchema,
+});
+
 export type CreateDocumentInput = z.infer<typeof createDocumentSchema>;
 export type AddMemberInput = z.infer<typeof addMemberSchema>;
 export type UpdateMemberRoleInput = z.infer<typeof updateMemberRoleSchema>;
 export type RemoveMemberInput = z.infer<typeof removeMemberSchema>;
 export type RestoreVersionInput = z.infer<typeof restoreVersionSchema>;
 export type DeleteDocumentInput = z.infer<typeof deleteDocumentSchema>;
+export type RenameDocumentInput = z.infer<typeof renameDocumentSchema>;
+export type LeaveDocumentInput = z.infer<typeof leaveDocumentSchema>;

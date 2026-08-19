@@ -1,3 +1,4 @@
+import Link from "next/link";
 import type { DocumentRole } from "@prisma/client";
 import { canEditDocument } from "@/lib/documents/permissions";
 import { restoreVersionAction } from "./actions";
@@ -16,12 +17,14 @@ type VersionHistoryProps = {
   documentId: string;
   role: DocumentRole;
   versions: VersionHistoryItem[];
+  selectedDiffRevision: number | null;
 };
 
 export function VersionHistory({
   documentId,
   role,
   versions,
+  selectedDiffRevision,
 }: VersionHistoryProps) {
   const canRestore = canEditDocument(role);
 
@@ -57,22 +60,45 @@ export function VersionHistory({
                 </p>
               </div>
 
-              {canRestore && !version.isCurrent ? (
-                <form action={restoreVersionAction}>
-                  <input type="hidden" name="documentId" value={documentId} />
-                  <input
-                    type="hidden"
-                    name="revision"
-                    value={version.revision}
-                  />
-                  <button
-                    type="submit"
-                    className="rounded-md border border-zinc-200 px-2 py-1 text-xs text-zinc-700 hover:bg-white"
+              <div className="flex shrink-0 items-center gap-2">
+                {/* Revision 0 is the starting point, so there is no earlier
+                    revision to compare it against. */}
+                {version.revision > 0 ? (
+                  <Link
+                    href={`/documents/${documentId}?diff=${version.revision}`}
+                    scroll={false}
+                    aria-current={
+                      version.revision === selectedDiffRevision
+                        ? "true"
+                        : undefined
+                    }
+                    className={
+                      version.revision === selectedDiffRevision
+                        ? "rounded-md border border-zinc-900 bg-zinc-900 px-2 py-1 text-xs text-white"
+                        : "rounded-md border border-zinc-200 px-2 py-1 text-xs text-zinc-700 hover:bg-white"
+                    }
                   >
-                    Restore
-                  </button>
-                </form>
-              ) : null}
+                    Changes
+                  </Link>
+                ) : null}
+
+                {canRestore && !version.isCurrent ? (
+                  <form action={restoreVersionAction}>
+                    <input type="hidden" name="documentId" value={documentId} />
+                    <input
+                      type="hidden"
+                      name="revision"
+                      value={version.revision}
+                    />
+                    <button
+                      type="submit"
+                      className="rounded-md border border-zinc-200 px-2 py-1 text-xs text-zinc-700 hover:bg-white"
+                    >
+                      Restore
+                    </button>
+                  </form>
+                ) : null}
+              </div>
             </div>
           </li>
         ))}

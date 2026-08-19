@@ -14,7 +14,9 @@ import {
   addMemberSchema,
   deleteDocumentSchema,
   documentIdSchema,
+  leaveDocumentSchema,
   removeMemberSchema,
+  renameDocumentSchema,
   restoreVersionSchema,
   updateMemberRoleSchema,
 } from "@/lib/validations/document";
@@ -43,6 +45,15 @@ export type RemoveMemberState = {
 };
 
 export type DeleteDocumentState = {
+  error?: string;
+};
+
+export type RenameDocumentState = {
+  error?: string;
+  success?: string;
+};
+
+export type LeaveDocumentState = {
   error?: string;
 };
 
@@ -243,6 +254,76 @@ export async function removeMemberAction(
   revalidatePath(`/documents/${parsed.data.documentId}`);
 
   return { success: "Member removed." };
+}
+
+export async function renameDocumentAction(
+  _prevState: RenameDocumentState,
+  formData: FormData,
+): Promise<RenameDocumentState> {
+  const user = await requireUser();
+
+  const parsed = renameDocumentSchema.safeParse({
+    documentId: formData.get("documentId"),
+    title: formData.get("title"),
+  });
+
+  if (!parsed.success) {
+    return { error: parsed.error.issues[0]?.message ?? "Invalid input" };
+  }
+
+  const membership = await getDocumentMembership(user.id, parsed.data.documentId);
+
+  // Renaming is an edit to the document, not a membership change, so editors
+  // can do it too — the same line the rest of the app draws.
+  if (!membership || !canEditDocument(membership.role)) {
+    return { error: "Only owners and editors can rename this document" };
+  }
+
+  await db.document.update({
+    where: { id: parsed.data.documentId },
+    data: { title: parsed.data.title },
+  });
+
+  revalidatePath(`/documents/${parsed.data.documentId}`);
+  revalidatePath("/dashboard");
+
+  return { success: "Title updated." };
+}
+
+export async function leaveDocumentAction(
+  _prevState: LeaveDocumentState,
+  formData: FormData,
+): Promise<LeaveDocumentState> {
+  const user = await requireUser();
+
+  const parsed = leaveDocumentSchema.safeParse({
+    documentId: formData.get("documentId"),
+  });
+
+  if (!parsed.success) {
+    return { error: parsed.error.issues[0]?.message ?? "Invalid input" };
+  }
+
+  // Deleting by userId means a member can only ever remove themselves, and the
+  // owner exclusion keeps a document from being left with nobody who can manage
+  // it. An owner who wants out deletes the document instead.
+  const { count } = await db.documentMember.deleteMany({
+    where: {
+      documentId: parsed.data.documentId,
+      userId: user.id,
+      role: { not: DocumentRole.OWNER },
+    },
+  });
+
+  if (count === 0) {
+    return {
+      error:
+        "You cannot leave a document you own. Delete it instead, or transfer ownership first.",
+    };
+  }
+
+  revalidatePath("/dashboard");
+  redirect("/dashboard");
 }
 
 export async function deleteDocumentAction(formData: FormData) {

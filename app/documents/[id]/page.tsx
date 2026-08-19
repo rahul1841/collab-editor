@@ -12,19 +12,28 @@ import {
 } from "@/lib/documents/queries";
 import { DocumentRole } from "@prisma/client";
 import { DocumentEditor } from "@/components/documents/document-editor";
+import { getRevisionDiff } from "@/lib/documents/versions";
 import { AddMemberForm } from "./add-member-form";
 import { AiAssistant } from "./ai-assistant";
 import { DeleteDocumentForm } from "./delete-document-form";
+import { LeaveDocumentForm } from "./leave-document-form";
 import { MemberRoleForm, RemoveMemberForm } from "./member-role-form";
+import { RenameDocumentForm } from "./rename-document-form";
+import { RevisionDiffView } from "./revision-diff";
 import { VersionHistory } from "./version-history";
 
 type DocumentPageProps = {
   params: Promise<{ id: string }>;
+  searchParams: Promise<{ diff?: string | string[] }>;
 };
 
-export default async function DocumentPage({ params }: DocumentPageProps) {
+export default async function DocumentPage({
+  params,
+  searchParams,
+}: DocumentPageProps) {
   const user = await requireUser();
   const { id } = await params;
+  const { diff } = await searchParams;
 
   const membership = await getDocumentMembership(user.id, id);
 
@@ -38,6 +47,14 @@ export default async function DocumentPage({ params }: DocumentPageProps) {
   const currentUserLabel = user.name ?? user.email ?? "Me";
   const versions = await getDocumentVersions(user.id, id);
 
+  // Hand-editable, so anything that is not a positive integer simply shows no
+  // diff rather than erroring the page.
+  const requestedDiff = Number(Array.isArray(diff) ? diff[0] : diff);
+  const revisionDiff =
+    Number.isInteger(requestedDiff) && requestedDiff > 0
+      ? await getRevisionDiff(user.id, id, requestedDiff)
+      : null;
+
   return (
     <div className="mx-auto flex w-full max-w-5xl flex-1 flex-col px-4 py-12 sm:px-6">
       <Link
@@ -49,9 +66,16 @@ export default async function DocumentPage({ params }: DocumentPageProps) {
 
       <div className="mt-4 flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between">
         <div>
-          <h1 className="text-2xl font-semibold tracking-tight text-zinc-900">
-            {document.title}
-          </h1>
+          {userCanEdit ? (
+            <RenameDocumentForm
+              documentId={document.id}
+              title={document.title}
+            />
+          ) : (
+            <h1 className="text-2xl font-semibold tracking-tight text-zinc-900">
+              {document.title}
+            </h1>
+          )}
           <p className="mt-2 text-sm text-zinc-600">
             Your role:{" "}
             <span className="font-medium text-zinc-900">
@@ -62,7 +86,9 @@ export default async function DocumentPage({ params }: DocumentPageProps) {
 
         {userCanManageMembers ? (
           <DeleteDocumentForm documentId={document.id} />
-        ) : null}
+        ) : (
+          <LeaveDocumentForm documentId={document.id} />
+        )}
       </div>
 
       <div className="mt-8 grid gap-6 lg:grid-cols-[2fr_1fr]">
@@ -86,6 +112,15 @@ export default async function DocumentPage({ params }: DocumentPageProps) {
             canEdit={userCanEdit}
           />
         </section>
+
+        {revisionDiff ? (
+          <div className="lg:col-span-2 lg:order-last">
+            <RevisionDiffView
+              documentId={document.id}
+              revisionDiff={revisionDiff}
+            />
+          </div>
+        ) : null}
 
         <aside className="space-y-6">
           <AiAssistant documentId={document.id} canEdit={userCanEdit} />
@@ -140,6 +175,7 @@ export default async function DocumentPage({ params }: DocumentPageProps) {
             documentId={document.id}
             role={membership.role}
             versions={versions}
+            selectedDiffRevision={revisionDiff?.revision ?? null}
           />
         </aside>
       </div>

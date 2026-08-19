@@ -1,8 +1,57 @@
+import { Prisma } from "@prisma/client";
+import { z } from "zod";
 import { db } from "@/lib/db";
 
-export async function getDocumentsForUser(userId: string) {
+export const DOCUMENTS_PAGE_SIZE = 20;
+
+const MAX_SEARCH_LENGTH = 120;
+
+/**
+ * These values come straight off the URL, where anyone can hand-edit them.
+ * Everything is caught rather than thrown: a bad `?page=abc` should quietly
+ * render page one instead of erroring the dashboard, and it must never reach
+ * Prisma as a negative `skip`.
+ */
+const documentListParamsSchema = z.object({
+  q: z
+    .string()
+    .catch("")
+    .transform((value) => value.trim().slice(0, MAX_SEARCH_LENGTH)),
+  page: z.coerce.number().int().min(1).catch(1),
+});
+
+type DocumentListParams = {
+  q?: string | string[];
+  page?: string | string[];
+};
+
+export async function getDocumentsForUser(
+  userId: string,
+  params: DocumentListParams = {},
+) {
+  const { q, page } = documentListParamsSchema.parse(params);
+
+  const where: Prisma.DocumentMemberWhereInput = q
+    ? {
+        userId,
+        document: {
+          title: { contains: escapeLikePattern(q), mode: "insensitive" },
+        },
+      }
+    : { userId };
+
+  // Two plain reads rather than one transaction. Prisma inherits Postgres's
+  // READ COMMITTED default, under which every statement takes a fresh snapshot
+  // — so wrapping these would hold a connection for the app's busiest page
+  // without making the count and the rows agree. A membership created between
+  // them shifts the total by one, which is ordinary for a paginated list.
+  const total = await db.documentMember.count({ where });
+  const pageCount = Math.max(1, Math.ceil(total / DOCUMENTS_PAGE_SIZE));
+  // Deep-linking past the end lands on the last page instead of a blank one.
+  const currentPage = Math.min(page, pageCount);
+
   const memberships = await db.documentMember.findMany({
-    where: { userId },
+    where,
     include: {
       document: {
         select: {
@@ -12,19 +61,34 @@ export async function getDocumentsForUser(userId: string) {
         },
       },
     },
-    orderBy: {
-      document: {
-        updatedAt: "desc",
-      },
-    },
+    // `documentId` breaks ties: without a unique tiebreaker, documents that
+    // share an `updatedAt` can repeat or vanish as you page through them.
+    orderBy: [{ document: { updatedAt: "desc" } }, { documentId: "asc" }],
+    skip: (currentPage - 1) * DOCUMENTS_PAGE_SIZE,
+    take: DOCUMENTS_PAGE_SIZE,
   });
 
-  return memberships.map((membership) => ({
-    id: membership.document.id,
-    title: membership.document.title,
-    role: membership.role,
-    updatedAt: membership.document.updatedAt,
-  }));
+  return {
+    documents: memberships.map((membership) => ({
+      id: membership.document.id,
+      title: membership.document.title,
+      role: membership.role,
+      updatedAt: membership.document.updatedAt,
+    })),
+    total,
+    page: currentPage,
+    pageCount,
+    query: q,
+  };
+}
+
+/**
+ * `contains` binds the value as a parameter, so this is not an injection
+ * concern — but `%` and `_` are still wildcards inside the generated ILIKE.
+ * Unescaped, a search for "100%" quietly matches every document.
+ */
+function escapeLikePattern(value: string) {
+  return value.replace(/[\\%_]/g, (character) => `\\${character}`);
 }
 
 export async function getDocumentMembership(userId: string, documentId: string) {
